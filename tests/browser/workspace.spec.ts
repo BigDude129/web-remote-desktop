@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { fixture, testPassword } from '../helpers.js';
 import { mkdir } from 'node:fs/promises';
 
@@ -17,6 +17,264 @@ async function signIn(page: Page) {
   await page.getByRole('button', { name: '로그인', exact: true }).click();
   await expect(page.getByRole('heading', { name: '내 기기', exact: true })).toBeVisible();
 }
+
+async function openInputFixture(page: Page) {
+  const registered = await runtime.agentLogin();
+  const agent = runtime.agentSocket(registered.token);
+  await agent.json();
+  await signIn(page);
+  await page.getByRole('button', { name: '원격 연결', exact: true }).click();
+  const start = await agent.json();
+  agent.send({ type: 'ready', sessionId: start.sessionId });
+  const jpeg = await page.evaluate(() => {
+    const frame = document.createElement('canvas');
+    frame.width = 800;
+    frame.height = 450;
+    return frame.toDataURL('image/jpeg').split(',')[1];
+  });
+  agent.ws.send(Buffer.from(jpeg, 'base64'));
+  const canvas = page.locator('canvas');
+  await expect(canvas).not.toHaveClass('waiting-canvas');
+  const inputs = () =>
+    agent.messages.map((item) => JSON.parse(item.data.toString()).input).filter(Boolean);
+  return { agent, canvas, inputs, sessionId: start.sessionId };
+}
+
+// JPEG frames whose red value grows by 8 from one to the next.
+async function redFrames(page: Page) {
+  const frames = await page.evaluate(() =>
+    Array.from({ length: 30 }, (_, i) => {
+      const frame = document.createElement('canvas');
+      frame.width = 320;
+      frame.height = 180;
+      const context = frame.getContext('2d')!;
+      context.fillStyle = `rgb(${i * 8}, 0, ${255 - i * 8})`;
+      context.fillRect(0, 0, 320, 180);
+      return frame.toDataURL('image/jpeg').split(',')[1];
+    }),
+  );
+  return frames.map((frame) => Buffer.from(frame, 'base64'));
+}
+
+const red = (canvas: Locator) =>
+  canvas.evaluate(
+    (element) => (element as HTMLCanvasElement).getContext('2d')!.getImageData(5, 5, 1, 1).data[0],
+  );
+
+test('frame rate starts at 5, goes up to 60, is remembered and fits a 320px screen', async ({
+  page,
+}) => {
+  const { agent } = await openInputFixture(page);
+  const rates = () =>
+    agent.messages
+      .map((item) => JSON.parse(item.data.toString()))
+      .filter((message) => message.type === 'rate')
+      .map((message) => message.fps);
+  const selector = page.getByLabel('화면 속도');
+  await expect(selector).toHaveValue('5');
+  await expect.poll(rates).toEqual([5]);
+  // The test agent reports an old version, which ignores the setting.
+  await expect(page.getByText('PC 에이전트 0.1.4 이상에서 적용됩니다')).toBeVisible();
+  await selector.selectOption('60');
+  await expect.poll(rates).toEqual([5, 60]);
+  await page.screenshot({ path: 'local/previews/frame-rate.png' });
+  // A page that nobody sees falls back to the lowest rate.
+  for (const hidden of [true, false])
+    await page.evaluate((value) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => value });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+  await expect.poll(rates).toEqual([5, 60, 5, 60]);
+  // The choice belongs to this PC only.
+  const { id } = runtime.store.db.prepare('SELECT id FROM devices').get()!;
+  expect(
+    await page.evaluate(() =>
+      Object.entries(localStorage).filter(([key]) => key.startsWith('desklink.fps')),
+    ),
+  ).toEqual([[`desklink.fps.${id}`, '60']]);
+  await page.getByRole('button', { name: '연결 종료', exact: true }).click();
+  runtime.store.db.prepare("UPDATE devices SET agent_version='0.1.4'").run();
+  await page.reload();
+  await page.setViewportSize({ width: 320, height: 700 });
+  agent.messages.length = 0;
+  await page.getByRole('button', { name: '원격 연결', exact: true }).click();
+  const start = await agent.json();
+  agent.send({ type: 'ready', sessionId: start.sessionId });
+  await expect.poll(rates).toEqual([60]);
+  await expect(selector).toHaveValue('60');
+  await expect(page.getByText(/현재 \d+ FPS · [\d.]+ Mbps/)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  const box = (await selector.boundingBox())!;
+  expect(box.x >= 0 && box.x + box.width <= 320).toBe(true);
+  await page.screenshot({ path: 'local/previews/frame-rate-320.png' });
+});
+
+test('a burst ends with the newest frame on screen even while decoding is slow', async ({
+  page,
+}) => {
+  let received = 0;
+  let answered = 0;
+  page.on('websocket', (socket) => {
+    socket.on('framereceived', ({ payload }) => {
+      if (typeof payload !== 'string') received++;
+    });
+    socket.on('framesent', ({ payload }) => {
+      if (payload === '{"kind":"ack"}') answered++;
+    });
+  });
+  const { agent, canvas, sessionId } = await openInputFixture(page);
+  await page.getByLabel('화면 속도').selectOption('60');
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap.bind(window);
+    window.createImageBitmap = (async (image: Blob) => {
+      do await new Promise((done) => setTimeout(done, 40));
+      while (Reflect.get(window, 'decodingPaused'));
+      return decode(image);
+    }) as typeof window.createImageBitmap;
+  });
+  const frames = await redFrames(page);
+  for (const frame of frames) {
+    agent.ws.send(frame);
+    await new Promise((done) => setTimeout(done, 16));
+  }
+  await expect.poll(() => red(canvas)).toBeGreaterThan(29 * 8 - 6);
+  // Every frame was answered, also those that were replaced before they could be drawn.
+  const flow = runtime.hub.viewers.get(sessionId)!.flow!;
+  await expect.poll(() => (Reflect.get(flow, 'sent') as unknown[]).length).toBe(0);
+  // Two more frames arrive while one is being decoded. None is answered before that is over.
+  await page.evaluate(() => Reflect.set(window, 'decodingPaused', true));
+  Reflect.set(flow, 'window', 3);
+  received = answered = 0;
+  for (const frame of [2, 10, 20]) agent.ws.send(frames[frame]);
+  await expect.poll(() => received).toBe(3);
+  await page.waitForTimeout(100);
+  expect(answered).toBe(0);
+  await page.evaluate(() => Reflect.set(window, 'decodingPaused', false));
+  await expect.poll(async () => Math.abs((await red(canvas)) - 20 * 8)).toBeLessThan(6);
+  await expect.poll(() => answered).toBe(3);
+  expect(runtime.store.session(sessionId)?.state).toBe('active');
+});
+
+test('an unreadable picture is skipped, but a screen that cannot be drawn ends the session', async ({
+  page,
+}) => {
+  const { agent, canvas, sessionId } = await openInputFixture(page);
+  const frames = await redFrames(page);
+  const state = () => runtime.store.session(sessionId)?.state;
+  agent.ws.send(Buffer.from([0xff, 0xd8, 0, 0, 0xff, 0xd9]));
+  agent.ws.send(frames[20]);
+  await expect.poll(async () => Math.abs((await red(canvas)) - 20 * 8)).toBeLessThan(6);
+  expect(state()).toBe('active');
+  await page.evaluate(() => {
+    HTMLCanvasElement.prototype.getContext = () => null;
+  });
+  const failing = performance.now();
+  await expect
+    .poll(
+      () => {
+        agent.ws.send(frames[10]);
+        return state();
+      },
+      { intervals: [250], timeout: 10_000 },
+    )
+    .toBe('ended');
+  expect(performance.now() - failing).toBeGreaterThan(2500);
+  await expect(page.getByText('화면을 읽지 못했습니다. 다시 연결해 주세요.').first()).toBeVisible();
+});
+
+test('Shift stays held across typing and clicks and is released on blur', async ({ page }) => {
+  const { canvas, inputs } = await openInputFixture(page);
+  await canvas.focus();
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('a');
+  await canvas.click();
+  await page.keyboard.up('Shift');
+  await expect
+    .poll(() => inputs().some((input) => input.code === 'ShiftLeft' && !input.down))
+    .toBe(true);
+  const down = inputs().findIndex((input) => input.code === 'ShiftLeft' && input.down);
+  const up = inputs().findIndex((input) => input.code === 'ShiftLeft' && !input.down);
+  expect(down).toBeGreaterThanOrEqual(0);
+  expect(
+    inputs()
+      .slice(down + 1, up)
+      .some((input) => input.code === 'KeyA' && input.down),
+  ).toBe(true);
+  expect(
+    inputs()
+      .slice(down + 1, up)
+      .some((input) => input.kind === 'button' && input.down),
+  ).toBe(true);
+  expect(
+    inputs()
+      .slice(down + 1, up)
+      .some((input) => input.kind === 'release'),
+  ).toBe(false);
+  await page.keyboard.down('Shift');
+  await page.getByRole('button', { name: '문자열 입력' }).click();
+  await expect
+    .poll(() =>
+      inputs()
+        .slice(up + 1)
+        .some((input) => input.kind === 'release'),
+    )
+    .toBe(true);
+  await page.keyboard.up('Shift');
+});
+
+test('letterboxed screen maps clicks to the image and ignores padding', async ({ page }) => {
+  const { canvas, inputs } = await openInputFixture(page);
+  await canvas.evaluate((element) => {
+    element.style.width = '600px';
+    element.style.height = '500px';
+    element.style.maxWidth = 'none';
+    element.style.maxHeight = 'none';
+  });
+  // 800:450 content occupies 600x337.5, centered in a 600x500 canvas box.
+  await canvas.click({ position: { x: 150, y: 115 } });
+  await expect.poll(() => inputs().filter((input) => input.kind === 'button').length).toBe(2);
+  const down = inputs().findIndex((input) => input.kind === 'button' && input.down);
+  expect(inputs()[down - 1].kind).toBe('move');
+  expect(inputs()[down - 1].x).toBeCloseTo(0.25, 2);
+  expect(inputs()[down - 1].y).toBeCloseTo(0.1, 2);
+  await canvas.click({ position: { x: 150, y: 20 } });
+  await canvas.dispatchEvent('keydown', { code: 'KeyA' });
+  await expect.poll(() => inputs().some((input) => input.code === 'KeyA')).toBe(true);
+  expect(inputs().filter((input) => input.kind === 'button')).toHaveLength(2);
+});
+
+test('send congestion preserves click coordinates and releases, and fails visibly at the hard limit', async ({
+  page,
+}) => {
+  const { canvas, inputs, sessionId } = await openInputFixture(page);
+  await page.evaluate(() => {
+    Object.defineProperty(WebSocket.prototype, 'bufferedAmount', {
+      configurable: true,
+      get: () => 96 * 1024,
+    });
+  });
+  await canvas.click();
+  await page.keyboard.down('Control');
+  await page.getByRole('button', { name: '문자열 입력' }).click();
+  await expect.poll(() => inputs().some((input) => input.kind === 'release')).toBe(true);
+  const buttons = inputs().filter((input) => input.kind === 'button');
+  expect(buttons.map((input) => input.down)).toEqual([true, false]);
+  const down = inputs().findIndex((input) => input.kind === 'button' && input.down);
+  expect(inputs()[down - 1].kind).toBe('move');
+  expect(inputs().some((input) => input.code === 'ControlLeft' && input.down)).toBe(true);
+  await page.keyboard.up('Control');
+  await page.getByLabel('한글 · 모바일 입력').fill('전송 실패 시 보존');
+  await page.evaluate(() => {
+    Object.defineProperty(WebSocket.prototype, 'bufferedAmount', {
+      configurable: true,
+      get: () => 256 * 1024,
+    });
+  });
+  await page.getByRole('button', { name: '전송', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('입력 전송이 지연');
+  await expect(page.getByLabel('한글 · 모바일 입력')).toHaveValue('전송 실패 시 보존');
+  await expect.poll(() => runtime.store.session(sessionId)?.state).toBe('ended');
+});
 
 test('login, empty state, installation guide and logout', async ({ page }) => {
   const errors: string[] = [];

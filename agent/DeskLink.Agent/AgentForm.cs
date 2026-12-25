@@ -43,7 +43,7 @@ internal sealed class AgentForm : Form
         stop.Height = 36; stop.Dock = DockStyle.Top; stop.Margin = new Padding(0, 0, 0, 15);
         status.Dock = DockStyle.Top; status.Height = 60;
         panel.Controls.Add(login); panel.Controls.Add(stop); panel.Controls.Add(status);
-        panel.Controls.Add(new Label { Text = $"로그인하면 같은 계정의 웹 사용자가 화면과 입력을 제어할 수 있습니다. 창을 닫거나 중단하면 즉시 연결을 해제합니다.\n기본 모니터 · 5 FPS · 잠금/UAC 미지원 · v{AgentInfo.Version}", AutoSize = true, MaximumSize = new Size(380, 0), ForeColor = Color.SlateGray, Font = new Font("Malgun Gothic", 9) });
+        panel.Controls.Add(new Label { Text = $"로그인하면 같은 계정의 웹 사용자가 화면과 입력을 제어할 수 있습니다. 창을 닫거나 중단하면 즉시 연결을 해제합니다.\n기본 모니터 · 기본 5 FPS, 웹에서 최대 60 FPS 선택 · 잠금/UAC 미지원 · v{AgentInfo.Version}", AutoSize = true, MaximumSize = new Size(380, 0), ForeColor = Color.SlateGray, Font = new Font("Malgun Gothic", 9) });
         panel.Controls.Add(checkUpdate); panel.Controls.Add(updateLink);
         var license = new LinkLabel { Text = "MIT 라이선스", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
         panel.Controls.Add(license);

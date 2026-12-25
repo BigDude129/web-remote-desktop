@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Expand, Keyboard, Monitor, Send, X } from 'lucide-react';
-import { keyCodes, type Device, type RemoteInput, type RemoteSession } from '../shared/protocol.js';
+import {
+  frameRates,
+  keyCodes,
+  type Device,
+  type FrameRate,
+  type RemoteSession,
+  type ViewerMessage,
+} from '../shared/protocol.js';
+import { newerVersion } from '../shared/releases.js';
+
+const RATE_AGENT_VERSION = '0.1.4';
 
 const reasons: Record<string, string> = {
   agent_disconnected: '에이전트 연결이 끊겼습니다.',
@@ -15,6 +25,7 @@ const reasons: Record<string, string> = {
   server_shutdown: '서버가 종료되었습니다.',
   viewer_timeout: '브라우저 연결 응답 시간이 초과되었습니다. 다시 연결해 주세요.',
   agent_replaced: '에이전트가 다시 로그인했습니다.',
+  agent_slow: '에이전트로 입력을 보내는 연결이 지연되어 종료했습니다. 다시 연결해 주세요.',
   user_ended: '연결을 종료했습니다.',
 };
 
@@ -51,21 +62,43 @@ export function Viewer({
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
     );
   });
+  const rateKey = `desklink.fps.${device.id}`;
+  const [fps, setFps] = useState<FrameRate>(() => {
+    try {
+      const saved = Number(localStorage.getItem(rateKey));
+      return frameRates.find((rate) => rate === saved) ?? 5;
+    } catch {
+      return 5;
+    }
+  });
+  const selectedFps = useRef(fps);
+  const received = useRef({ frames: 0, bytes: 0 });
+  const [traffic, setTraffic] = useState({ fps: 0, mbps: 0 });
   const lastMove = useRef(0);
   const pressedPointer = useRef<number | null>(null);
 
-  function send(input: RemoteInput) {
-    if (inputBlocked.current && input.kind !== 'release' && input.kind !== 'resume') return false;
-    if (
-      active.current &&
-      ws.current?.readyState === WebSocket.OPEN &&
-      ws.current.bufferedAmount < 64 * 1024
-    ) {
-      ws.current.send(JSON.stringify(input));
-      return true;
+  function send(input: ViewerMessage, essential = false) {
+    if (inputBlocked.current && !['release', 'resume', 'rate', 'ack'].includes(input.kind))
+      return false;
+    const socket = ws.current;
+    if (!active.current || socket?.readyState !== WebSocket.OPEN) return false;
+    if (socket.bufferedAmount >= 256 * 1024) {
+      active.current = false;
+      setReady(false);
+      setEnded(true);
+      setStatus(
+        '입력 전송이 지연되어 연결을 종료했습니다. 네트워크를 확인하고 다시 연결해 주세요.',
+      );
+      socket.close(1000, 'input_backpressure');
+      return false;
     }
-    return false;
+    // Only disposable hover/move updates may be dropped. Never silently lose a release.
+    if (input.kind === 'move' && !essential && socket.bufferedAmount >= 64 * 1024) return false;
+    socket.send(JSON.stringify(input));
+    return true;
   }
+  // Nobody watches a hidden page, but it would keep receiving at full rate.
+  const requestRate = () => send({ kind: 'rate', fps: document.hidden ? 5 : selectedFps.current });
   const release = () => {
     pressedPointer.current = null;
     send({ kind: 'release' });
@@ -73,19 +106,62 @@ export function Viewer({
 
   useEffect(() => {
     let disposed = false;
-    let decoding = false;
+    let drawing = false;
+    let acknowledging = false;
+    let unanswered = 0;
+    let failingSince: number | undefined;
+    let waiting: Blob | undefined;
+    // Frames that arrive while one is being decoded replace each other, so the newest is always
+    // drawn and the last change on the remote screen is never skipped. Replaced frames are
+    // acknowledged with the drawn one: when drawing stalls, the relay stops sending.
+    const draw = async () => {
+      drawing = true;
+      while (waiting && !disposed) {
+        const image = waiting;
+        const answers = unanswered;
+        waiting = undefined;
+        unanswered = 0;
+        let bitmap: ImageBitmap | undefined;
+        try {
+          bitmap = await createImageBitmap(image);
+          const target = canvas.current;
+          if (!disposed && target && active.current) {
+            if (target.width !== bitmap.width) target.width = bitmap.width;
+            if (target.height !== bitmap.height) target.height = bitmap.height;
+            target.getContext('2d')!.drawImage(bitmap, 0, 0);
+            received.current.frames++;
+            setHasFrame(true);
+          }
+          failingSince = undefined;
+        } catch {
+          // The next picture makes up for an unreadable one. When none can be shown for three
+          // seconds, receiving more of them is a waste.
+          failingSince ??= performance.now();
+          if (!disposed && performance.now() - failingSince > 3000) {
+            setStatus('화면을 읽지 못했습니다. 다시 연결해 주세요.');
+            socket.close();
+          }
+        } finally {
+          bitmap?.close();
+        }
+        for (let i = 0; i < answers; i++) send({ kind: 'ack' });
+      }
+      drawing = false;
+    };
     const socket = new WebSocket(
       `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/viewer/${session.id}`,
     );
     ws.current = socket;
-    socket.onmessage = async (event) => {
+    socket.onmessage = (event) => {
       if (typeof event.data === 'string') {
         const message = JSON.parse(event.data);
         if (message.type === 'ready') {
           active.current = true;
           setReady(true);
           setStatus('연결됨 · 화면을 클릭해 조작하세요');
+          requestRate();
         }
+        if (message.type === 'rate') acknowledging = true;
         if (message.type === 'warning' && message.code === 'input_failed') {
           inputBlocked.current = true;
           release();
@@ -102,23 +178,11 @@ export function Viewer({
         }
         return;
       }
-      if (decoding || disposed) return;
-      decoding = true;
-      try {
-        const bitmap = await createImageBitmap(event.data as Blob);
-        const target = canvas.current;
-        if (!disposed && target && active.current) {
-          if (target.width !== bitmap.width) target.width = bitmap.width;
-          if (target.height !== bitmap.height) target.height = bitmap.height;
-          target.getContext('2d')?.drawImage(bitmap, 0, 0);
-          setHasFrame(true);
-        }
-        bitmap.close();
-      } catch {
-        if (!disposed) setStatus('화면을 읽지 못했습니다. 다시 연결해 주세요.');
-      } finally {
-        decoding = false;
-      }
+      if (disposed) return;
+      waiting = event.data as Blob;
+      received.current.bytes += waiting.size;
+      if (acknowledging) unanswered++;
+      if (!drawing) void draw();
     };
     socket.onerror = () => {
       if (!disposed) setStatus('원격 연결을 열지 못했습니다.');
@@ -138,6 +202,7 @@ export function Viewer({
     const blur = () => release();
     const visibility = () => {
       if (document.hidden) release();
+      requestRate();
     };
     window.addEventListener('blur', blur);
     document.addEventListener('visibilitychange', visibility);
@@ -169,15 +234,50 @@ export function Viewer({
     return () => target.removeEventListener('wheel', wheel);
   }, []);
 
+  useEffect(() => {
+    if (!ready) return;
+    let since = performance.now();
+    const timer = setInterval(() => {
+      const { frames, bytes } = received.current;
+      // Timers of a hidden page run late.
+      const seconds = (performance.now() - since) / 1000;
+      since = performance.now();
+      received.current = { frames: 0, bytes: 0 };
+      setTraffic({ fps: Math.round(frames / seconds), mbps: (bytes * 8) / seconds / 1e6 });
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      setTraffic({ fps: 0, mbps: 0 });
+    };
+  }, [ready]);
+
+  function selectFps(rate: FrameRate) {
+    setFps(rate);
+    selectedFps.current = rate;
+    requestRate();
+    try {
+      localStorage.setItem(rateKey, String(rate));
+    } catch {
+      /* Keep the setting for this session when storage is unavailable. */
+    }
+  }
+
   function position(event: React.PointerEvent<HTMLCanvasElement>, force = false) {
-    if (!force && performance.now() - lastMove.current < 25) return;
+    if (!force && performance.now() - lastMove.current < 25) return false;
     lastMove.current = performance.now();
-    const rect = event.currentTarget.getBoundingClientRect();
-    send({
-      kind: 'move',
-      x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
-    });
+    const target = event.currentTarget;
+    const rect = target.getBoundingClientRect();
+    const scale = Math.min(rect.width / target.width, rect.height / target.height);
+    if (scale <= 0) return false;
+    const width = target.width * scale;
+    const height = target.height * scale;
+    const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
+    const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
+    if (pressedPointer.current === null && (x < 0 || x > 1 || y < 0 || y > 1)) return false;
+    return send(
+      { kind: 'move', x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) },
+      force,
+    );
   }
   function key(event: React.KeyboardEvent, down: boolean) {
     if (capsAsHangul && event.code === 'CapsLock') {
@@ -259,12 +359,19 @@ export function Viewer({
           onKeyUp={(event) => key(event, false)}
           onPointerMove={(event) => position(event)}
           onPointerDown={(event) => {
-            if (!ready) return;
+            if (
+              !ready ||
+              !hasFrame ||
+              inputBlocked.current ||
+              pressedPointer.current !== null ||
+              ![0, 1, 2].includes(event.button)
+            )
+              return;
             event.preventDefault();
+            if (!position(event, true)) return;
             event.currentTarget.focus();
             pressedPointer.current = event.pointerId;
             event.currentTarget.setPointerCapture(event.pointerId);
-            position(event, true);
             send({
               kind: 'button',
               button: event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left',
@@ -272,6 +379,7 @@ export function Viewer({
             });
           }}
           onPointerUp={(event) => {
+            if (pressedPointer.current !== event.pointerId) return;
             position(event, true);
             send({
               kind: 'button',
@@ -305,8 +413,7 @@ export function Viewer({
           className="text-send"
           onSubmit={(event) => {
             event.preventDefault();
-            if (text) {
-              send({ kind: 'text', text });
+            if (text && send({ kind: 'text', text })) {
               setText('');
             }
           }}
@@ -377,7 +484,25 @@ export function Viewer({
             </button>
           ))}
         </div>
-        <span>기본 화면 · JPEG 5 FPS</span>
+        <div className="frame-rate">
+          <label htmlFor="frame-rate">화면 속도</label>
+          <select
+            id="frame-rate"
+            value={fps}
+            onChange={(event) => selectFps(Number(event.target.value) as FrameRate)}
+          >
+            {frameRates.map((rate) => (
+              <option key={rate} value={rate}>
+                최대 {rate} FPS{rate === 5 ? ' (기본)' : ''}
+              </option>
+            ))}
+          </select>
+          <span>
+            {newerVersion(RATE_AGENT_VERSION, device.agentVersion)
+              ? `PC 에이전트 ${RATE_AGENT_VERSION} 이상에서 적용됩니다 (현재 ${device.agentVersion})`
+              : `현재 ${traffic.fps} FPS · ${traffic.mbps.toFixed(1)} Mbps (시간당 약 ${(traffic.mbps * 0.45).toFixed(1)} GB)`}
+          </span>
+        </div>
       </footer>
     </div>
   );

@@ -6,7 +6,7 @@
 
 사용자가 서버의 클라이언트 목록, 웹 로그인, 로그인한 에이전트의 원격 수행을 요청하고 Windows 우선 실제 화면 제어 MVP를 선택했다. 앱 0.1.0에서 웹/API/SQLite/Windows GUI/실제 JPEG 중계를 구현했다. [현재 아키텍처](architecture.md), [벤치마킹](benchmarks.md), [검증](validation.md), [결정](decisions.md)을 기준으로 개발한다.
 
-현재는 서버 중계 최대 1600×900/목표 5 FPS JPEG다. 고성능·직결 목표 달성을 뜻하지 않으며 Microsoft RDP 프로토콜은 구현하지 않았다. 아래 결론·실행 계획은 **고성능 엔진에 관한 과거 제안과 장기 검증 계획**으로 보존한다. Sunshine/moonlight-web-stream 설치·실측, 게임/모바일 실기기 검증은 여전히 미실행이다.
+현재는 서버 중계 최대 1600×900 JPEG이며 기본 5 FPS, 0.1.4부터 웹에서 최대 60 FPS를 선택한다. 고성능·직결 목표 달성을 뜻하지 않으며 Microsoft RDP 프로토콜은 구현하지 않았다. 아래 결론·실행 계획은 **고성능 엔진에 관한 과거 제안과 장기 검증 계획**으로 보존한다. Sunshine/moonlight-web-stream 설치·실측, 게임/모바일 실기기 검증은 여전히 미실행이다.
 
 ## 결론
 

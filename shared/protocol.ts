@@ -68,6 +68,17 @@ export const inputSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('resume') }).strict(),
 ]);
 export type RemoteInput = z.infer<typeof inputSchema>;
+
+// What a viewer sends about the screen besides input. The relay answers these itself: agents end
+// the session on an input kind they do not know.
+export const frameRates = [5, 15, 30, 60] as const;
+export type FrameRate = (typeof frameRates)[number];
+export const viewerMessageSchema = z.discriminatedUnion('kind', [
+  ...inputSchema.options,
+  z.object({ kind: z.literal('rate'), fps: z.literal(frameRates) }).strict(),
+  z.object({ kind: z.literal('ack') }).strict(),
+]);
+export type ViewerMessage = z.infer<typeof viewerMessageSchema>;
 export interface User {
   id: string;
   username: string;

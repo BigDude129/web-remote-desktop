@@ -20,6 +20,7 @@ internal sealed class AgentClient : IDisposable
     private string? sessionId;
     private bool inputRecovery;
     private bool inputBlocked;
+    private volatile int frameRate; // 0 until the viewer selects one.
     private bool disposed;
     internal event Action<string>? Status;
     internal event Action? SignedOut;
@@ -76,8 +77,8 @@ internal sealed class AgentClient : IDisposable
                 connectTimeout.CancelAfter(TimeSpan.FromSeconds(15));
                 await connection.ConnectAsync(address.Uri, connectTimeout.Token);
                 delay = 1;
-                await ReceiveAsync(connection, cancellation);
-                if (!cancellation.IsCancellationRequested) break;
+                if (!await ReceiveAsync(connection, cancellation)) break;
+                Status?.Invoke($"연결 끊김 · {delay}초 후 다시 연결합니다.");
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { break; }
             catch (WebSocketException) when (connection.HttpStatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
@@ -107,7 +108,8 @@ internal sealed class AgentClient : IDisposable
         SignedOut?.Invoke();
     }
 
-    private async Task ReceiveAsync(ClientWebSocket connection, CancellationToken cancellation)
+    // True means transport loss; only explicit authorization loss ends the login.
+    private async Task<bool> ReceiveAsync(ClientWebSocket connection, CancellationToken cancellation)
     {
         var buffer = new byte[16 * 1024];
         while (!cancellation.IsCancellationRequested && connection.State == WebSocketState.Open)
@@ -117,7 +119,7 @@ internal sealed class AgentClient : IDisposable
             do
             {
                 received = await connection.ReceiveAsync(new ArraySegment<byte>(buffer), cancellation);
-                if (received.MessageType == WebSocketMessageType.Close) return;
+                if (received.MessageType == WebSocketMessageType.Close) return true;
                 if (received.MessageType != WebSocketMessageType.Text || message.Length + received.Count > 16 * 1024)
                     throw new IOException("Invalid server message");
                 message.Write(buffer, 0, received.Count);
@@ -131,8 +133,9 @@ internal sealed class AgentClient : IDisposable
                     Status?.Invoke("온라인 · 내 계정의 원격 연결을 기다립니다.");
                     break;
                 case "revoked":
+                    if (data.GetProperty("reason").GetString() == "server_shutdown") return true;
                     Status?.Invoke("서버에서 원격 허용이 해제되었습니다. 다시 로그인하세요.");
-                    return;
+                    return false;
                 case "start":
                     await StopCaptureAsync();
                     sessionId = data.GetProperty("sessionId").GetString()!;
@@ -145,6 +148,10 @@ internal sealed class AgentClient : IDisposable
                     else await SendJsonAsync(new { type = "ready", sessionId }, cancellation);
                     var currentSession = sessionId;
                     captureTask = CaptureAsync(currentSession, captureLifetime.Token);
+                    break;
+                case "rate":
+                    if (data.GetProperty("sessionId").GetString() == sessionId)
+                        frameRate = Math.Clamp(data.GetProperty("fps").GetInt32(), 1, ScreenStream.MaxFrameRate);
                     break;
                 case "stop":
                     if (data.GetProperty("sessionId").GetString() != sessionId) break;
@@ -180,16 +187,17 @@ internal sealed class AgentClient : IDisposable
                     break;
             }
         }
+        return !cancellation.IsCancellationRequested;
     }
 
     private async Task CaptureAsync(string id, CancellationToken cancellation)
     {
         try
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(200));
-            do
+            using var screen = new ScreenStream();
+            while (true)
             {
-                var frame = await Task.Run(NativeDesktop.Capture, cancellation);
+                var frame = await Task.Run(() => NextFrame(screen, cancellation), cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 // Cancelling a send may abort ClientWebSocket. A session stop waits for
                 // the bounded in-flight send, preserving the agent's control connection.
@@ -197,7 +205,7 @@ internal sealed class AgentClient : IDisposable
                 sendTimeout.CancelAfter(TimeSpan.FromSeconds(5));
                 try { await SendAsync(frame, WebSocketMessageType.Binary, sendTimeout.Token); }
                 catch (OperationCanceledException) when (!lifetime.Token.IsCancellationRequested) { socket?.Abort(); throw; }
-            } while (await timer.WaitForNextTickAsync(cancellation));
+            }
         }
         catch (OperationCanceledException) { }
         catch (WebSocketException) { socket?.Abort(); }
@@ -209,6 +217,17 @@ internal sealed class AgentClient : IDisposable
             try { await SendJsonAsync(new { type = "error", sessionId = id, code = NativeDesktop.DesktopAvailable() ? "capture_failed" : "desktop_unavailable" }, lifetime!.Token); }
             catch (Exception) { socket?.Abort(); }
         }
+    }
+
+    // Web pages that select a rate confirm every picture they receive. Older ones may drop the last
+    // change without a trace, so they keep getting five pictures a second even when nothing moves.
+    // 150 ms is short enough for that and still keeps a late picture from being repeated at once.
+    private byte[] NextFrame(ScreenStream screen, CancellationToken cancellation)
+    {
+        var selected = frameRate;
+        return selected == 0
+            ? screen.Next(5, TimeSpan.FromMilliseconds(150), cancellation)
+            : screen.Next(selected, TimeSpan.FromSeconds(1), cancellation);
     }
 
     private async Task SendAsync(byte[] data, WebSocketMessageType type, CancellationToken cancellation)
@@ -227,12 +246,14 @@ internal sealed class AgentClient : IDisposable
     private async Task StopCaptureAsync()
     {
         captureLifetime?.Cancel();
+        // Held keys and buttons must not wait for a picture that is stuck on a slow connection.
+        desktop.ReleaseAll();
         if (captureTask is not null)
         {
             try { await captureTask; } catch (OperationCanceledException) { }
         }
         desktop.ReleaseAll();
-        captureLifetime?.Dispose(); captureLifetime = null; captureTask = null; sessionId = null; inputBlocked = false; inputRecovery = false;
+        captureLifetime?.Dispose(); captureLifetime = null; captureTask = null; sessionId = null; inputBlocked = false; inputRecovery = false; frameRate = 0;
     }
 
     internal async Task LogoutAsync()

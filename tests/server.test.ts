@@ -7,6 +7,42 @@ import { tmpdir } from 'node:os';
 import { fixture, rejectedSocket, testPassword } from './helpers.js';
 import { Store, digest } from '../server/store.js';
 
+test('slow viewer drops frames until its send queue drains', async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const login = await f.login();
+  const registered = await f.agentLogin();
+  const agent = f.agentSocket(registered.token);
+  await agent.json();
+  const { session } = await (
+    await f.request('/sessions', {
+      method: 'POST',
+      headers: login.headers,
+      body: JSON.stringify({ deviceId: registered.deviceId }),
+    })
+  ).json();
+  const viewer = f.viewerSocket(session.id, login.cookie);
+  await agent.json();
+  agent.send({ type: 'ready', sessionId: session.id, inputRecovery: true });
+  await viewer.json();
+  const socket = f.hub.viewers.get(session.id)!.ws;
+  Object.defineProperty(socket, 'bufferedAmount', { configurable: true, get: () => 1 });
+  agent.ws.send(Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]));
+  agent.send({
+    type: 'warning',
+    sessionId: session.id,
+    code: 'input_failed',
+    operation: 'key',
+    nativeError: 0,
+  });
+  assert.equal((await viewer.json()).type, 'warning');
+  assert.equal(viewer.messages.filter((item) => item.binary).length, 0);
+  Object.defineProperty(socket, 'bufferedAmount', { configurable: true, get: () => 0 });
+  const fresh = Buffer.from([0xff, 0xd8, 2, 0xff, 0xd9]);
+  agent.ws.send(fresh);
+  assert.deepEqual(await viewer.next(true), fresh);
+});
+
 test('web authentication requires origin, protects cookies and rejects missing CSRF', async (t) => {
   const f = await fixture();
   t.after(() => f.close());

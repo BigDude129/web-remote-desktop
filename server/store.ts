@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomBytes, randomUUID, scrypt, createHash, timingSafeEqual } from 'node:crypto';
@@ -38,6 +38,10 @@ export interface SessionRow {
 
 export class Store {
   readonly db: DatabaseSync;
+  // Checked again for every relayed frame and acknowledgement, so these are prepared only once.
+  private readonly authQuery: StatementSync;
+  private readonly sessionQuery: StatementSync;
+  private readonly openSessionQuery: StatementSync;
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
@@ -74,6 +78,15 @@ export class Store {
       ) STRICT;
       PRAGMA user_version = 1;
     `);
+    this.authQuery = this.db.prepare(
+      `SELECT u.id, u.username, u.name, a.hash, a.kind, a.device_id AS deviceId,
+      a.expires_at AS expiresAt, a.csrf FROM auth_sessions a JOIN users u ON u.id=a.user_id
+      WHERE a.hash=? AND a.kind=? AND a.expires_at>?`,
+    );
+    this.sessionQuery = this.db.prepare('SELECT * FROM remote_sessions WHERE id=?');
+    this.openSessionQuery = this.db.prepare(
+      'SELECT id, state FROM remote_sessions WHERE device_id=? AND ended_at IS NULL',
+    );
   }
 
   async createUser(username: string, name: string, password: string): Promise<User> {
@@ -116,13 +129,7 @@ export class Store {
   }
 
   authByHash(hash: string, kind: Auth['kind']): Auth | undefined {
-    return this.db
-      .prepare(
-        `SELECT u.id, u.username, u.name, a.hash, a.kind, a.device_id AS deviceId,
-      a.expires_at AS expiresAt, a.csrf FROM auth_sessions a JOIN users u ON u.id=a.user_id
-      WHERE a.hash=? AND a.kind=? AND a.expires_at>?`,
-      )
-      .get(hash, kind, Date.now()) as Auth | undefined;
+    return this.authQuery.get(hash, kind, Date.now()) as Auth | undefined;
   }
 
   registerDevice(
@@ -152,8 +159,12 @@ export class Store {
   }
 
   session(id: string): SessionRow | undefined {
-    return this.db.prepare('SELECT * FROM remote_sessions WHERE id=?').get(id) as unknown as
-      SessionRow | undefined;
+    return this.sessionQuery.get(id) as unknown as SessionRow | undefined;
+  }
+
+  // The session that a device is serving at the moment.
+  openSession(deviceId: string): Pick<SessionRow, 'id' | 'state'> | undefined {
+    return this.openSessionQuery.get(deviceId) as unknown as SessionRow | undefined;
   }
 
   audit(ownerId: string, event: string, deviceId: string | null = null) {

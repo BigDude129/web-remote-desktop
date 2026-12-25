@@ -3,7 +3,8 @@ import type { Server, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
-import { inputSchema, MAX_FRAME_BYTES } from '../shared/protocol.js';
+import { MAX_FRAME_BYTES, viewerMessageSchema } from '../shared/protocol.js';
+import { FrameFlow } from './flow.js';
 import { Store, type Auth } from './store.js';
 import type { Config } from './config.js';
 
@@ -13,6 +14,7 @@ interface AgentPeer {
   alive: boolean;
   frameWindow: number;
   frames: number;
+  frameLimit: number;
 }
 interface ViewerPeer {
   ws: WebSocket;
@@ -22,6 +24,9 @@ interface ViewerPeer {
   alive: boolean;
   inputRecovery: boolean;
   inputBlocked: boolean;
+  fps: number;
+  // Set once the viewer selects a rate. Web pages before 0.1.4 do not acknowledge frames.
+  flow?: FrameFlow;
 }
 const agentMessage = z.discriminatedUnion('type', [
   z
@@ -118,10 +123,28 @@ export class Hub {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
   }
 
+  // Each second allows the highest rate selected during it. A lower rate or a new session must not
+  // turn frames that are already counted or still under way into an excess.
+  private allowRate(agent: AgentPeer, fps: number) {
+    if (Date.now() - agent.frameWindow >= 1000) {
+      agent.frameWindow = Date.now();
+      agent.frames = 0;
+      agent.frameLimit = 0;
+    }
+    agent.frameLimit = Math.max(agent.frameLimit, 15, fps * 1.25);
+  }
+
   private attachAgent(ws: WebSocket, auth: Auth) {
     const id = auth.deviceId!;
     this.disconnectAgent(id, 'agent_replaced');
-    const peer: AgentPeer = { ws, auth, alive: true, frameWindow: Date.now(), frames: 0 };
+    const peer: AgentPeer = {
+      ws,
+      auth,
+      alive: true,
+      frameWindow: Date.now(),
+      frames: 0,
+      frameLimit: 0,
+    };
     this.agents.set(id, peer);
     this.store.db.prepare('UPDATE devices SET last_seen=? WHERE id=?').run(Date.now(), id);
     this.store.audit(auth.id, 'agent.online', id);
@@ -137,9 +160,7 @@ export class Hub {
         this.disconnectAgent(id, 'auth_expired');
         return;
       }
-      const session = this.store.db
-        .prepare('SELECT id, state FROM remote_sessions WHERE device_id=? AND ended_at IS NULL')
-        .get(id) as { id: string; state: string } | undefined;
+      const session = this.store.openSession(id);
       if (!session) return;
       if (binary) {
         if (session.state !== 'active') return;
@@ -154,14 +175,15 @@ export class Hub {
           this.end(session.id, 'invalid_frame');
           return;
         }
-        if (Date.now() - peer.frameWindow >= 1000) {
-          peer.frameWindow = Date.now();
-          peer.frames = 0;
-        }
-        if (++peer.frames > 15) return;
-        const viewer = this.viewers.get(session.id)?.ws;
-        if (viewer?.readyState === WebSocket.OPEN && viewer.bufferedAmount < MAX_FRAME_BYTES)
-          viewer.send(frame, { binary: true });
+        const viewer = this.viewers.get(session.id);
+        if (!viewer) return;
+        this.allowRate(peer, viewer.fps);
+        if (++peer.frames > peer.frameLimit) return;
+        if (viewer.flow) {
+          // Acknowledgements are only a viewer's word. Do not buffer for one that never reads.
+          if (viewer.ws.bufferedAmount < MAX_FRAME_BYTES) viewer.flow.push(frame);
+        } else if (viewer.ws.readyState === WebSocket.OPEN && viewer.ws.bufferedAmount === 0)
+          viewer.ws.send(frame, { binary: true });
         return;
       }
       try {
@@ -226,8 +248,13 @@ export class Hub {
       alive: true,
       inputRecovery: false,
       inputBlocked: false,
+      fps: 5,
     };
     this.viewers.set(id, peer);
+    const forward = (message: object) => {
+      if (agent.ws.bufferedAmount > 256 * 1024) this.end(id, 'agent_slow');
+      else this.send(agent.ws, message);
+    };
     this.send(agent.ws, { type: 'start', sessionId: id, viewer: auth.name, inputRecovery: true });
     this.store.audit(auth.id, 'session.started', deviceId);
     ws.on('error', () => ws.terminate());
@@ -254,12 +281,24 @@ export class Hub {
         peer.window = Date.now();
         peer.inputs = 0;
       }
-      if (binary || data.toString().length > 16_384 || ++peer.inputs > 240) {
-        this.end(id, 'invalid_input');
-        return;
-      }
       try {
-        const input = inputSchema.parse(JSON.parse(data.toString()));
+        if (binary || data.toString().length > 16_384) throw new Error('Unsupported message');
+        const input = viewerMessageSchema.parse(JSON.parse(data.toString()));
+        // The answer to a relayed frame is not user input. Everything else counts.
+        if (input.kind === 'ack' && peer.flow?.acknowledge()) return;
+        if (++peer.inputs > 240) throw new Error('Too many messages');
+        if (input.kind === 'ack') return;
+        if (input.kind === 'rate') {
+          peer.fps = input.fps;
+          this.allowRate(agent, input.fps);
+          peer.flow ??= new FrameFlow((frame) => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(frame, { binary: true });
+          });
+          // The viewer acknowledges only frames after this reply, so none is counted twice.
+          this.send(ws, { type: 'rate', fps: input.fps });
+          forward({ type: 'rate', sessionId: id, fps: input.fps });
+          return;
+        }
         if (input.kind === 'resume') {
           if (!peer.inputRecovery) {
             this.end(id, 'invalid_input');
@@ -267,11 +306,7 @@ export class Hub {
           }
           peer.inputBlocked = false;
         } else if (peer.inputBlocked && input.kind !== 'release') return;
-        if (agent.ws.bufferedAmount > 256 * 1024) {
-          this.end(id, 'agent_slow');
-          return;
-        }
-        this.send(agent.ws, { type: 'input', sessionId: id, input });
+        forward({ type: 'input', sessionId: id, input });
       } catch {
         this.end(id, 'invalid_input');
       }

@@ -5,11 +5,15 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../DeskLink.Agent/AgentClient.cs" Link="AgentClient.cs" />
     <Compile Include="../DeskLink.Agent/NativeDesktop.cs" Link="NativeDesktop.cs" />
+    <Compile Include="../DeskLink.Agent/ScreenStream.cs" Link="ScreenStream.cs" />
+    <Compile Include="../DeskLink.Agent/DesktopDuplication.cs" Link="DesktopDuplication.cs" />
+    <Compile Include="../DeskLink.Agent/FrameScaler.cs" Link="FrameScaler.cs" />
     <Compile Include="../DeskLink.Agent/AgentInfo.cs" Link="AgentInfo.cs" />
   </ItemGroup>
 </Project>

@@ -1534,6 +1534,20 @@ h3 {
   padding: 7px 11px;
   border-radius: 5px;
 }
+.viewer-footer .frame-rate {
+  align-items: center;
+}
+.viewer-footer select {
+  background: #28364d;
+  color: #afbfda;
+  border: 1px solid #3c4e68;
+  font: inherit;
+  font-size: var(--text-base);
+  min-height: 2.75rem;
+  max-width: 100%;
+  padding: 7px 11px;
+  border-radius: 5px;
+}
 .text-send {
   padding: 14px 20px;
   display: flex;
@@ -1709,9 +1723,6 @@ h3 {
   .device-grid {
     padding: 16px;
     gap: 14px;
-  }
-  .viewer-footer > span:last-child {
-    display: none;
   }
 }
 @media (max-width: 700px) {

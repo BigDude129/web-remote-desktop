@@ -53,11 +53,12 @@ UTF-8 JSON, HTTP 본문 최대 16 KiB. ID는 UUID, 시간은 Unix milliseconds. 
 | agent → 서버 | `{type:"ready",sessionId}` |
 | agent → 서버 | binary JPEG (active 동안만) |
 | 서버 → agent | `{type:"input",sessionId,input:RemoteInput}` |
+| 서버 → agent | `{type:"rate",sessionId,fps}` (0.1.4) |
 | 서버 → agent | `{type:"stop",sessionId,reason}` |
 | 서버 → agent | `{type:"revoked",reason}` 후 close |
 | agent → 서버 | `{type:"error",sessionId,code}` |
 
-error code: `capture_failed`, `desktop_unavailable`, `input_failed`. stop/단절 시 캡처와 키·버튼을 해제한다. revoked는 자동 재로그인하지 않는다. 캡처 종료를 기다린 뒤 다음 세션을 시작하여 이전 frame이 새 ready 뒤에 섞이지 않게 한다.
+error code: `capture_failed`, `desktop_unavailable`, `input_failed`. stop/단절 시 캡처와 키·버튼을 해제한다. 권한 철회 revoked는 자동 재로그인하지 않는다. 단, `revoked/server_shutdown`과 전송 연결 close는 로그인 토큰을 유지하고 기존 1~15초 재시도 루프로 연결을 복구한다. 401/403 및 server_shutdown 이외의 revoked는 로그인을 종료한다. 기존 원격 세션을 자동 복원하거나 입력을 재생하지 않는다. 캡처 종료를 기다린 뒤 다음 세션을 시작하여 이전 frame이 새 ready 뒤에 섞이지 않게 한다.
 
 ### 0.1.1 입력 실패 복구 확장
 
@@ -69,11 +70,23 @@ agent·서버·웹은 입력을 일시 중지하지만 JPEG 전송과 세션을 
 
 잠금·보안 데스크톱·캡처 오류·잘못된 메시지는 기존처럼 종료한다. nativeError만으로 UIPI나 게임 보안 차단을 단정하지 않는다. Windows 권한을 올리거나 보안 기능을 우회하는 변경은 없다.
 
+### 0.1.4 화면 속도와 전송량 조절
+
+- 웹은 ready 직후와 설정을 바꿀 때 `{kind:"rate",fps}`를 보낸다. 탭이 숨겨지면 5를, 다시 보이면 선택한 값을 보낸다. fps는 5·15·30·60만 허용한다. 서버는 이를 입력으로 전달하지 않고 웹에 `{type:"rate",fps}`로 답한 뒤 agent에 `{type:"rate",sessionId,fps}`를 보낸다. 이전 agent는 모르는 type을 무시하고 5 FPS를 유지한다.
+- 웹은 서버의 rate 답장 이후에 받은 JPEG마다 `{kind:"ack"}`를 한 번 보낸다. 디코딩을 기다리다 더 새로운 프레임으로 대체된 것의 ack는 그 프레임을 그린 뒤 함께 보낸다. 그리기가 멈추면 ack도 멈추고 서버는 전송을 멈춘다. 읽지 못한 프레임은 건너뛰며, 3초 동안 한 장도 그리지 못하면 웹이 연결을 끝낸다.
+- 서버는 ack를 기다리는 프레임 수를 1개에서 시작해 조절한다. 기준은 혼자 전송된 프레임의 왕복 시간이다. ack가 기준에 가까우면 늘리고(최대 30개) 60ms 넘게 늦어지면 조금씩 줄인다. 기준의 2배에 60ms를 더한 것보다 늦으면 회선이 느려진 것으로 보고 그 비율만큼 한 번에 줄이고, 줄이기 전에 보낸 프레임의 ack로는 다시 조절하지 않는다. 1개까지 줄면 기준을 다시 재므로 도중에 경로가 길어지거나 프레임이 커져도 회복한다. 한도를 넘은 프레임은 최신 한 장만 보관했다가 다음 ack에 보낸다.
+- ack만 보내고 데이터를 읽지 않는 viewer는 신뢰하지 않는다. viewer.bufferedAmount가 2 MiB 이상이면 새 프레임을 버린다.
+- rate를 받은 agent는 화면이 바뀔 때만 최대 fps로 보내고, 변화가 없으면 마지막 JPEG를 1초마다 다시 보낸다. GDI로 캡처할 때는 앞의 JPEG와 같으면 변화가 없는 것으로 본다.
+- rate를 보내지 않는 이전 웹에는 0.1.3 정책을 유지한다. agent는 200ms마다 계속 보내고 서버는 bufferedAmount가 0일 때만 전달한다.
+- rate와 ack는 입력 일시 정지 중에도 처리한다. 전달한 프레임에 대한 ack는 초당 입력 제한에 세지 않고, 대응하는 프레임이 없는 ack는 센다.
+
+서버와 웹은 함께 배포하며 agent와의 순서는 상관없다. 모두 0.1.4 이상일 때만 5 FPS를 넘는다. 서버를 이전 버전으로 되돌리면 열려 있던 웹을 새로고침해야 한다. 이전 서버는 rate를 잘못된 입력으로 보고 세션을 끝낸다. protocolVersion은 1을 유지한다.
+
 ## 브라우저 WebSocket
 
 `/ws/viewer/:sessionId`, 생성에 사용한 웹 쿠키+정확한 Origin. query string은 거부한다. HTTP 세션 생성 후 30초 안에 1회 attach한다. 같은 사용자라도 다른 로그인으로 attach할 수 없다.
 
-서버 → 웹: `{type:"ready"}`, binary JPEG, `{type:"ended",reason}`. 웹 → 서버는 아래 입력 자체다. 쉘/파일 실행 기능은 없다.
+서버 → 웹: `{type:"ready"}`, `{type:"rate",fps}`(0.1.4), binary JPEG, `{type:"ended",reason}`. 웹 → 서버는 아래 입력 자체다. 쉘/파일 실행 기능은 없다.
 
 ```ts
 type RemoteInput =
@@ -92,8 +105,12 @@ type RemoteInput =
 ## 상한과 종료
 
 - WS hard cap 2 MiB; agent JSON 4,096자, viewer JSON 16,384자 이내 + 필드별 스키마 상한.
-- viewer 입력 초당 240개, agent frame 초당 15개 상한(에이전트 목표 5). 웹 move 약 40Hz.
-- viewer 대기량 2 MiB 이상이면 frame drop; agent 입력 대기량 256 KiB 초과 시 세션 종료.
+- viewer 입력 초당 240개, agent frame 초당 15개 상한(에이전트 기본 5). 0.1.4에서 rate를 선택하면 frame 상한은 선택한 fps의 1.25배와 15 중 큰 값이다. 속도를 낮추거나 세션을 바꿔도 이미 시작한 1초 동안은 높은 쪽 상한을 유지한다. 웹 move 약 40Hz.
+- viewer 대기량 2 MiB 이상이면 frame drop; agent로 보낼 입력·rate의 대기량 256 KiB 초과 시 세션 종료(`agent_slow`).
+- 0.1.3에서는 위 viewer 프레임 대기 정책을 대체한다. viewer.bufferedAmount가 0일 때만 다음 JPEG를 전달하고 대기 데이터가 있으면 새 프레임을 버린다. 목표 캡처 5 FPS 및 기존 프레임 크기 제한은 유지한다. 새 wire 필드는 없다. rate를 보내는 0.1.4 웹에는 위의 ack 정책을 적용한다.
+- ShiftLeft/ShiftRight 메시지 형식은 동일하며 Windows에서 좌우 Shift 스캔 코드로 변환한다. 키 해제/포커스 상실 정책은 유지한다.
+- 웹 송신 대기량 64 KiB 이상에서 일반 move만 생략한다. 클릭 직전/해제 직전 move, 버튼, 키, release는 보존한다. 256 KiB 이상에서는 전송 지연을 표시하고 `input_backpressure` close로 연결을 종료한다(서버 감사 종료 이유는 viewer_disconnected). 전송에 실패한 문자열 입력은 지우지 않는다.
+- 웹 포인터 좌표는 object-fit:contain의 영상 영역을 기준으로 한다. 영상 밖 여백의 새 클릭은 무시하고, 이미 시작된 드래그는 영상 가장자리로 제한해 해제한다. Windows 이동은 기본 모니터의 SendInput 절대 좌표(0..65535)로 변환하여 버튼 입력과 순서를 유지한다.
 - 양쪽 15초 ping/pong, 무응답 감지 약 30초 이내. 인증/세션 만료는 1초 점검.
 - 종료 코드: `user_ended`, `web_logout`, `agent_logout`, `agent_disconnected`, `viewer_disconnected`, `viewer_timeout`, `device_revoked`, `agent_replaced`, `auth_expired`, `session_expired`, `connect_timeout`, `invalid_input`, `invalid_frame`, `invalid_agent_message`, `agent_slow`, `server_shutdown`, `server_restart` 및 capture/input 오류.
 

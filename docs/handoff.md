@@ -1,5 +1,9 @@
 # 협업 인수인계
 
+2026-12-25: 소스 0.1.4에서 웹의 화면 속도 선택(5·15·30·60 FPS, 기본 5)을 추가했다. 에이전트 캡처를 Desktop Duplication으로 바꾸고 서버가 웹의 ack에 맞춰 전송량을 조절한다. 이 PC 안에서 약 50~60 FPS를 확인했고 외부망·모바일·게임은 미검증이다. 운영 서버 배포, 에이전트 교체, 공개 Release는 미수행이다. 결정은 D-019, 수치는 validation, 메시지는 protocol의 0.1.4 절을 참고한다.
+
+2026-10-31: 소스 0.1.2 안정화 및 로컬 ZIP 생성. WebSocket close/server_shutdown 재접속, SendInput 마우스 이동 순서, 웹 여백 좌표·송신 적체 처리를 수정했다. 서버 19개/브라우저 8개/Windows self-test·실제 에이전트 재접속 검사 통과. 실행 중 로컬 에이전트는 읽기 전용 버전 검사 당시 0.1.0이었다. 교체·서버 배포·공개 Release·실제 iPad/게임 클릭 검증은 미수행이다. 상세 내용은 validation과 releases/v0.1.2.md를 참고한다.
+
 2026-10-16 / MVP 0.1.1. 사용자 요청으로 기존 작업을 main에 통합했다. 이후에도 별도 요청 전까지 새 브랜치 없이 main에서 직접 작업·커밋·푸시한다(RULE-022).
 
 ## 시작 위치
@@ -23,6 +27,7 @@
 | HTTP/쿠키/CSRF | server/app.ts, config.ts | protocol, server.test.ts |
 | 온라인/원격 수명주기 | server/hub.ts | AgentClient, Viewer, native-smoke |
 | 입력 규약 | shared/protocol.ts | NativeDesktop.Key/Apply, Viewer |
+| 화면 속도/전송량 조절 | ScreenStream.cs, DesktopDuplication.cs, FrameScaler.cs, server/flow.ts | Viewer, frames.test.ts, self-test, native-smoke |
 | 웹 UX | web/App.tsx, Viewer.tsx, styles.css | Playwright, 모바일 레이아웃 |
 | Windows | AgentForm, AgentClient, NativeDesktop | self-test, Integration 프로젝트 |
 | 릴리즈 | server/releases.ts, scripts/, ci.yml | releases.test.ts, version props, releases 문서 |

@@ -38,14 +38,13 @@ internal sealed class NativeDesktop
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetUserObjectInformation(IntPtr handle, int index, System.Text.StringBuilder text, int length, out int needed);
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseDesktop(IntPtr desktop);
 
+    private static readonly ImageCodecInfo JpegEncoder = ImageCodecInfo.GetImageEncoders().First(codec => codec.FormatID == ImageFormat.Jpeg.Guid);
     private readonly object gate = new();
     private readonly HashSet<string> keys = [];
     private readonly HashSet<string> buttons = [];
@@ -71,14 +70,24 @@ internal sealed class NativeDesktop
         using var source = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(source))
             graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
-        var scale = Math.Min(1.0, Math.Min(1600.0 / bounds.Width, 900.0 / bounds.Height));
-        using var target = new Bitmap(Math.Max(1, (int)(bounds.Width * scale)), Math.Max(1, (int)(bounds.Height * scale)));
+        var size = FrameSize(bounds.Size);
+        using var target = new Bitmap(size.Width, size.Height);
         using (var graphics = Graphics.FromImage(target)) graphics.DrawImage(source, new Rectangle(Point.Empty, target.Size));
-        var encoder = ImageCodecInfo.GetImageEncoders().First(codec => codec.FormatID == ImageFormat.Jpeg.Guid);
+        return EncodeJpeg(target);
+    }
+
+    internal static Size FrameSize(Size screen)
+    {
+        var scale = Math.Min(1.0, Math.Min(1600.0 / screen.Width, 900.0 / screen.Height));
+        return new Size(Math.Max(1, (int)(screen.Width * scale)), Math.Max(1, (int)(screen.Height * scale)));
+    }
+
+    internal static byte[] EncodeJpeg(Bitmap image)
+    {
         using var parameters = new EncoderParameters(1);
         parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 55L);
         using var stream = new MemoryStream();
-        target.Save(stream, encoder, parameters);
+        image.Save(stream, JpegEncoder, parameters);
         if (stream.Length > 2 * 1024 * 1024) throw new InvalidOperationException("capture_failed");
         return stream.ToArray();
     }
@@ -96,8 +105,7 @@ internal sealed class NativeDesktop
                     var x = input.GetProperty("x").GetDouble();
                     var y = input.GetProperty("y").GetDouble();
                     if (!double.IsFinite(x) || !double.IsFinite(y) || x is < 0 or > 1 || y is < 0 or > 1) throw new InvalidDataException();
-                    var bounds = Screen.PrimaryScreen!.Bounds;
-                    if (!SetCursorPos(bounds.Left + (int)Math.Round(x * (bounds.Width - 1)), bounds.Top + (int)Math.Round(y * (bounds.Height - 1)))) throw new NativeInputException("move", Marshal.GetLastWin32Error());
+                    Send([AbsoluteMove(x, y)], "move");
                     break;
                 case "button":
                     var button = input.GetProperty("button").GetString()!;
@@ -127,12 +135,13 @@ internal sealed class NativeDesktop
         }
     }
 
+    // Whatever Windows refuses to release at the moment stays noted for the next call.
     internal void ReleaseAll()
     {
         lock (gate)
         {
             var inputs = keys.Select(code => Key(code, false)).Concat(buttons.Select(button => MouseButton(button, false))).ToArray();
-            if (inputs.Length > 0) SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
+            if (inputs.Length > 0 && SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) != inputs.Length) return;
             keys.Clear(); buttons.Clear();
         }
     }
@@ -148,6 +157,17 @@ internal sealed class NativeDesktop
         new Input { Type = 1, Data = new InputUnion { Keyboard = new KeyboardInput { Scan = character, Flags = 0x0004 | 0x0002 } } },
     }).ToArray();
 
+    // Without VIRTUALDESK, absolute coordinates map to the primary monitor we capture.
+    // Queue movement through SendInput too, preserving its order relative to clicks.
+    internal static Input AbsoluteMove(double x, double y)
+    {
+        if (!double.IsFinite(x) || !double.IsFinite(y) || x is < 0 or > 1 || y is < 0 or > 1)
+            throw new InvalidDataException();
+        return new Input { Type = 0, Data = new InputUnion { Mouse = new MouseInput {
+            Dx = (int)Math.Round(x * 65535), Dy = (int)Math.Round(y * 65535), Flags = 0x0001 | 0x8000,
+        } } };
+    }
+
     private static Input MouseButton(string button, bool down) => new()
     {
         Type = 0,
@@ -161,6 +181,11 @@ internal sealed class NativeDesktop
 
     internal static Input Key(string code, bool down)
     {
+        if (code is "ShiftLeft" or "ShiftRight")
+            return new Input { Type = 1, Data = new InputUnion { Keyboard = new KeyboardInput {
+                Scan = code == "ShiftLeft" ? (ushort)0x2A : (ushort)0x36,
+                Flags = 0x0008 | (down ? 0u : 0x0002),
+            } } };
         ushort value = code switch
         {
             "Enter" => 0x0D, "Escape" => 0x1B, "Backspace" => 0x08, "Tab" => 0x09, "Space" => 0x20,
