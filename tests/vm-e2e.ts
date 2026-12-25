@@ -203,6 +203,8 @@ try {
         windowsHide: true,
         env: {
           ...process.env,
+          // Started from PowerShell 7, Windows PowerShell would load its incompatible modules.
+          PSModulePath: undefined,
           DESKLINK_TEST_ARCHIVE: archive,
           DESKLINK_TEST_INSTALL: join(installed, 'agent'),
         },
