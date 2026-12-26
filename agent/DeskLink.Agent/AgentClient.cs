@@ -134,7 +134,7 @@ internal sealed class AgentClient : IDisposable
                 received = await connection.ReceiveAsync(new ArraySegment<byte>(buffer), cancellation);
                 if (received.MessageType == WebSocketMessageType.Close) return true;
                 if (received.MessageType != WebSocketMessageType.Text || message.Length + received.Count > 16 * 1024)
-                    throw new IOException("Invalid server message");
+                    throw new InvalidDataException("Invalid server message");
                 message.Write(buffer, 0, received.Count);
             } while (!received.EndOfMessage);
             using var document = JsonDocument.Parse(message.ToArray());
@@ -152,7 +152,7 @@ internal sealed class AgentClient : IDisposable
                 case "start":
                     await StopCaptureAsync();
                     sessionId = data.GetProperty("sessionId").GetString()!;
-                    if (!Guid.TryParse(sessionId, out _)) throw new IOException("Invalid session");
+                    if (!Guid.TryParse(sessionId, out _)) throw new InvalidDataException("Invalid session");
                     captureLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                     inputBlocked = false;
                     inputRecovery = data.TryGetProperty("inputRecovery", out var recovery) && recovery.ValueKind == JsonValueKind.True;

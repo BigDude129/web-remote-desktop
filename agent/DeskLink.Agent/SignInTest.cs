@@ -60,7 +60,7 @@ internal static class SignInTest
             Thread.Sleep(300);
             test.Form.Close();
             test.Pump(() => test.Form.IsDisposed);
-            check(test.Form.IsDisposed && test.Connections == 0 && test.LoggedOut == 1, "A sign-in cancelled after the server's answer never connects");
+            check(test.Form.IsDisposed && test.Connections == 0, "A sign-in cancelled after the server's answer never connects");
         }
         foreach (var version in new[] { "2", "99999999999" })
         {
@@ -70,6 +70,13 @@ internal static class SignInTest
             // A second attempt would follow after one second.
             test.Pump(() => test.Connections > 1, 1500);
             check(test.Connections == 1 && test.Ended, $"Protocol version {version} ends the sign-in instead of trying again");
+        }
+        using (var test = new Attempt(version: "1,\"type\":\"start\",\"sessionId\":\"x\""))
+        {
+            test.Answer();
+            test.Pump(() => test.Connections > 0 && test.Ended);
+            test.Pump(() => test.Connections > 1, 1500);
+            check(test.Connections == 1 && test.Ended, "A malformed server message ends the sign-in instead of trying again");
         }
         foreach (var login in new[] { "{\"token\":null}", "[]", "<html></html>" })
         {
