@@ -37,7 +37,7 @@ internal sealed class AgentClient : IDisposable
         return uri;
     }
 
-    internal async Task LoginAsync(string address, string username, string password, string name)
+    internal async Task LoginAsync(string address, string username, string password, string name, CancellationToken cancellation)
     {
         await LogoutAsync();
         server = ValidateServer(address);
@@ -45,17 +45,29 @@ internal sealed class AgentClient : IDisposable
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(server, "/api/agent/login"));
         request.Headers.Add("X-DeskLink-Agent", "1");
         request.Content = JsonContent.Create(new { username, password, installationId, name, platform = "windows", agentVersion = AgentInfo.Version, protocolVersion = AgentInfo.ProtocolVersion });
-        using var response = await http.SendAsync(request);
+        using var response = await http.SendAsync(request, cancellation);
         if (!response.IsSuccessStatusCode)
         {
             var message = response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
                 ? "로그인 시도가 많습니다. 1분 후 다시 시도하세요." : "로그인하지 못했습니다. 서버 주소와 계정을 확인하세요.";
             throw new InvalidOperationException(message);
         }
-        using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        token = result.RootElement.GetProperty("token").GetString()!;
+        token = ReadToken(await response.Content.ReadAsStringAsync());
+        // Not online yet: whoever cancelled signs out again with the token that was just received.
+        cancellation.ThrowIfCancellationRequested();
         lifetime = new CancellationTokenSource();
         worker = RunAsync(lifetime.Token);
+    }
+
+    private static string ReadToken(string answer)
+    {
+        try
+        {
+            using var result = JsonDocument.Parse(answer);
+            if (result.RootElement.GetProperty("token").GetString() is { Length: > 0 } value) return value;
+        }
+        catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException) { }
+        throw new InvalidOperationException("DeskLink 서버의 응답이 아닙니다. 서버 주소를 확인하세요.");
     }
 
     private async Task RunAsync(CancellationToken cancellation)
@@ -90,8 +102,9 @@ internal sealed class AgentClient : IDisposable
             {
                 Status?.Invoke($"연결 끊김 · {delay}초 후 다시 연결합니다.");
             }
-            catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException)
+            catch (Exception)
             {
+                // Signing out and closing the window wait for this task, so it must never fail.
                 Status?.Invoke("서버 메시지를 처리하지 못했습니다. 에이전트 버전을 확인하세요.");
                 break;
             }
@@ -129,7 +142,7 @@ internal sealed class AgentClient : IDisposable
             switch (data.GetProperty("type").GetString())
             {
                 case "welcome":
-                    if (data.GetProperty("protocolVersion").GetInt32() != AgentInfo.ProtocolVersion) throw new IOException("Unsupported protocol");
+                    if (data.GetProperty("protocolVersion").GetInt32() != AgentInfo.ProtocolVersion) throw new InvalidDataException("Unsupported protocol");
                     Status?.Invoke("온라인 · 내 계정의 원격 연결을 기다립니다.");
                     break;
                 case "revoked":
@@ -255,6 +268,8 @@ internal sealed class AgentClient : IDisposable
         desktop.ReleaseAll();
         captureLifetime?.Dispose(); captureLifetime = null; captureTask = null; sessionId = null; inputBlocked = false; inputRecovery = false; frameRate = 0;
     }
+
+    internal void ReleaseInput() => desktop.ReleaseAll();
 
     internal async Task LogoutAsync()
     {

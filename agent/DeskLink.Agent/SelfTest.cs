@@ -32,6 +32,7 @@ internal static class SelfTest
             try { AgentClient.ValidateServer("http://192.0.2.1:3000"); } catch (InvalidOperationException) { rejected = true; }
             Check(rejected, "Reject remote plaintext HTTP");
             Check(ScalesLikeReference(), "Frame scaling matches plain bilinear arithmetic");
+            SignInTest.Run(Check);
             if (!skipCapture && NativeDesktop.DesktopAvailable())
             {
                 var frame = NativeDesktop.Capture();

@@ -12,7 +12,7 @@ using (var duplication = DesktopDuplication.TryOpen()) Console.WriteLine(duplica
 using var client = new AgentClient();
 client.Status += message => { if (message.StartsWith("온라인")) Console.WriteLine("ONLINE"); };
 client.SignedOut += () => Console.WriteLine("SIGNED_OUT");
-await client.LoginAsync(origin.ToString(), data.GetProperty("username").GetString()!, data.GetProperty("password").GetString()!, "Native integration fixture");
+await client.LoginAsync(origin.ToString(), data.GetProperty("username").GetString()!, data.GetProperty("password").GetString()!, "Native integration fixture", CancellationToken.None);
 var finished = Task.Run(() =>
 {
     MovingWindow? window = null;

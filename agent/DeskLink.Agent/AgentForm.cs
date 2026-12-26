@@ -12,12 +12,14 @@ internal sealed class AgentForm : Form
     private readonly TextBox deviceName = new() { Name = "DeviceName", Text = Environment.MachineName };
     private readonly Button login = new() { Name = "AllowRemote", Text = "로그인하고 원격 허용", BackColor = Color.FromArgb(64, 93, 230), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
     private readonly Button stop = new() { Name = "StopRemote", Text = "원격 허용 중단 / 로그아웃", Enabled = false };
-    private readonly Label status = new() { Text = "로그아웃 상태 · 화면을 공유하지 않습니다.", AutoSize = false, ForeColor = Color.FromArgb(77, 99, 139) };
+    private readonly Label status = new() { Name = "ConnectionStatus", Text = "로그아웃 상태 · 화면을 공유하지 않습니다.", AutoSize = false, ForeColor = Color.FromArgb(77, 99, 139) };
     private readonly AgentClient client = new();
     private readonly Button checkUpdate = new() { Text = "업데이트 확인", AutoSize = true };
     private readonly LinkLabel updateLink = new() { Text = "", AutoSize = true, MaximumSize = new Size(370, 0) };
     private string? releaseUrl;
+    private CancellationTokenSource? signIn; // Set while a sign-in is under way.
     private bool closing;
+    private bool closeRequested;
     private bool working;
     private bool signedIn;
 
@@ -82,35 +84,46 @@ internal sealed class AgentForm : Form
         field.Dock = DockStyle.Top; field.Margin = new Padding(0, 0, 0, 5); panel.Controls.Add(field);
     }
 
-    private async void LoginClicked(object? sender, EventArgs args)
+    internal async void LoginClicked(object? sender, EventArgs args)
     {
         if (working || signedIn) return;
         working = true; SetControls();
+        using var attempt = signIn = new CancellationTokenSource();
         var secret = password.Text; password.Clear();
         try
         {
             if (string.IsNullOrWhiteSpace(username.Text) || string.IsNullOrWhiteSpace(deviceName.Text) || secret.Length == 0)
                 throw new InvalidOperationException("계정, 비밀번호, 기기 이름을 입력하세요.");
             status.Text = "로그인하는 중…";
-            await client.LoginAsync(address.Text, username.Text.Trim(), secret, deviceName.Text.Trim());
+            await client.LoginAsync(address.Text, username.Text.Trim(), secret, deviceName.Text.Trim(), attempt.Token);
+            // The answer may have arrived just before Windows was locked or the window was closed.
+            attempt.Token.ThrowIfCancellationRequested();
             signedIn = true;
+        }
+        catch (OperationCanceledException) when (attempt.IsCancellationRequested)
+        {
+            await client.LogoutAsync();
+            status.Text = "로그인을 취소했습니다. 화면을 공유하지 않습니다.";
         }
         catch (Exception error) when (error is InvalidOperationException or HttpRequestException or TaskCanceledException or IOException)
         {
             status.Text = error is InvalidOperationException ? error.Message : "서버에 연결하지 못했습니다. 주소와 네트워크를 확인하세요.";
         }
-        finally { working = false; SetControls(); }
-        if (signedIn) _ = CheckUpdateAsync();
+        finally { signIn = null; working = false; SetControls(); }
+        if (closeRequested) Close();
+        else if (signedIn) _ = CheckUpdateAsync();
     }
 
     private async Task SignOutAsync()
     {
+        signIn?.Cancel();
         if (working) return;
         working = true; SetControls();
         await client.LogoutAsync();
         signedIn = false; working = false;
         status.Text = "로그아웃 상태 · 화면을 공유하지 않습니다.";
         SetControls();
+        if (closeRequested) Close();
     }
 
     private void SetControls()
@@ -120,16 +133,29 @@ internal sealed class AgentForm : Form
         address.Enabled = username.Enabled = password.Enabled = deviceName.Enabled = !working && !signedIn;
     }
 
-    private void SessionSwitched(object sender, SessionSwitchEventArgs args)
+    internal void SessionSwitched(object sender, SessionSwitchEventArgs args)
     {
         if (args.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
             OnUi(async () => await SignOutAsync());
+        // Windows may have refused to release held keys while its own screen was showing.
+        else if (args.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+            OnUi(client.ReleaseInput);
     }
 
     private async void CloseRequested(object? sender, FormClosingEventArgs args)
     {
         if (closing) return;
+        if (args.CloseReason == CloseReason.WindowsShutDown)
+        {
+            // Waiting would hold up the shutdown. If something else stops it, the agent stays signed out.
+            client.ReleaseInput();
+            _ = SignOutAsync();
+            return;
+        }
         args.Cancel = true;
+        // Whatever is under way closes the window when it has finished.
+        closeRequested = true;
+        signIn?.Cancel();
         if (working) return;
         working = true; SetControls();
         await client.LogoutAsync();
